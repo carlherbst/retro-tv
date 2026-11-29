@@ -135,9 +135,16 @@ uploads otherwise.
 | `min_seconds`, `max_seconds` | Leave out videos shorter or longer. Defaults 60 and 6 hours. |
 
 The list is read again every hour. A video that has gone from YouTube is skipped when its turn
-comes. The stream ends with each video and ErsatzTV asks again for the next, so give the
-stream file `is_live: true` and any `duration`; the guide shows the channel's name, not the
-videos' (ask `/now/<name>` for those). When the list changes, so does the order.
+comes. One video follows another in the same stream, on one clock. Give the stream file
+`is_live: true`; the guide shows the channel's name, not the videos' (ask `/now/<name>` for
+those). When the list changes, so does the order.
+
+**A stream must not end.** ErsatzTV takes the end of a remote stream as the end of the
+programme and shows its fallback picture until the guide's next block. So the relay starts a
+source that ends again inside the same answer (or moves to the next source), and it is worth
+keeping the stream file's `duration` short, an hour say: that is the longest a channel can
+stay dark after a failure the relay could not cover. Note that `24:00:00` is read as 24 days;
+write a day as `1.00:00:00`.
 
 ## A channel of films from a YouTube channel
 

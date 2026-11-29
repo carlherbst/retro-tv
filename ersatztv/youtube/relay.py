@@ -42,6 +42,10 @@ LIST_LOCK = threading.Lock()
 # A shuffle is sent this many seconds ahead of the clock and no more: the reader takes it as a
 # live stream and would otherwise be handed a whole film at once.
 LEAD_SECONDS = 12
+# The reader treats the end of a stream as the end of the programme and shows its fallback
+# picture until the guide's next block. So a stream that ends is started again inside the
+# same answer, at most this many times in a row without a minute of video in between.
+RESTARTS = 5
 VIDEO_ID = r"[A-Za-z0-9_-]{11}"
 
 
@@ -128,17 +132,19 @@ def vod(video):
     return entry
 
 
-def joined(entry, number, sound_at=None):
+def joined(entry, number, sound_at=None, picture_by=0.0):
     """(bytes, "") for one picture segment joined with its sound segment, their clocks kept;
     (None, why) if the join fails.
 
     A sound segment's clock starts at zero where the picture's carries on from the segment
     before. Played one by one from a playlist that does not matter; sent end to end as one
-    stream it does, so the shuffle gives the time the segment starts at as sound_at.
+    stream it does, so the shuffle gives the time the segment starts at as sound_at. It also
+    moves a later video's picture on by picture_by, so one video follows another on one clock.
     """
     shift = [] if sound_at is None else ["-itsoffset", "%.3f" % sound_at]
+    move = ["-itsoffset", "%.3f" % picture_by] if picture_by else []
     result = subprocess.run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-i", entry["picture"][number][1]] + shift +
+        ["ffmpeg", "-v", "error", "-nostdin"] + move + ["-i", entry["picture"][number][1]] + shift +
         ["-i", entry["sound"][number][1], "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
          "-copyts", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "-"],
         capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
@@ -318,21 +324,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not found:
             return self.plain(404, "unknown stream")
         name, sources = found
+        self.answered = False
+        failures = 0
+        while failures < RESTARTS:
+            began = time.time()
+            outcome = self.play_once(path, name, sources)
+            if outcome != "ended":
+                break
+            failures = 0 if time.time() - began > 60 else failures + 1
+            log(path, "the source ended; starting again")
+            time.sleep(1)
+        if not self.answered:
+            self.plain(502, "the source gave no video")
+
+    def play_once(self, path, name, sources):
+        """Play the first source that gives video. "gone" if the viewer left, "ended" if the
+        source stopped by itself, None if no source gave anything."""
         for index, source in enumerate(sources):
             last = index == len(sources) - 1
             if not last and time.time() - FAILED.get((name, index), 0) < RETRY_SECONDS:
                 continue
             if isinstance(source, dict):
-                sent = self.shuffle(path, name, source)
+                outcome = self.shuffle(path, name, source)
             else:
-                sent = self.live(path, source, FIRST_BYTE_TIMEOUT if last else FALLBACK_TIMEOUT)
-            if sent:
+                outcome = self.live(path, source, FIRST_BYTE_TIMEOUT if last else FALLBACK_TIMEOUT)
+            if outcome:
                 FAILED.pop((name, index), None)
-                return
+                return outcome
             FAILED[(name, index)] = time.time()
             if not last:
                 log(path, "source", index + 1, "gave nothing, trying the next")
-        self.plain(502, "the source gave no video")
+        return None
+
+    def begin(self):
+        """Send the answer's first lines, once."""
+        if not self.answered:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.end_headers()
+            self.answered = True
 
     def now(self, path):
         """What a shuffle is playing, as JSON: for a guide or a 'now playing' line."""
@@ -354,21 +384,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def live(self, path, address, patience):
-        """Pass one address through. False if it gave no video (nothing was sent to the viewer)."""
+        """Pass one address through. None if it gave no video, "gone" if the viewer left,
+        "ended" if the source stopped."""
         started = time.time()
         process = subprocess.Popen(live_command(address), stdout=subprocess.PIPE,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
-        sent = 0
+        sent, outcome = 0, "ended"
         try:
             ready, _, _ = select.select([process.stdout], [], [], patience)
             chunk = os.read(process.stdout.fileno(), 65536) if ready else b""
             if not chunk:
                 log(path, "no video within", int(time.time() - started), "s")
-                return False
+                return None
             log(path, "start, first video after", round(time.time() - started, 1), "s")
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp2t")
-            self.end_headers()
+            self.begin()
             while chunk:
                 self.wfile.write(chunk)
                 sent += len(chunk)
@@ -379,60 +408,71 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 chunk = os.read(process.stdout.fileno(), 65536)
             log(path, "source ended after", int(time.time() - started), "s")
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            outcome = "gone"
         finally:
             stop(process)
             log(path, "closed,", sent // 1048576, "MB in", int(time.time() - started), "s")
-        return True
+        return outcome
 
     def shuffle(self, path, name, source):
-        """Play what the clock says is on, from where it is, to that video's end; the reader
-        then asks again and gets the next one. False if no video could be played."""
-        videos = videos_of(source)
-        if not videos:
-            return False
-        index, position, order = on_air(name, videos, time.time())
-        entry = None
-        for attempt in range(3):  # a video that has gone from YouTube: play the next from its start
-            video, length, title = order[(index + attempt) % len(order)]
-            if attempt == 0 and length - position < 15:
-                continue  # it is about to end; not worth joining
-            entry = vod(video)
-            if entry:
-                position = position if attempt == 0 else 0
-                break
-        if not entry:
-            return False
-        number, clock = 0, 0.0
-        while number < len(entry["picture"]) - 1 and clock + float(entry["picture"][number][0]) <= position:
-            clock += float(entry["picture"][number][0])
-            number += 1
-        log(path, "start:", title[:60], "(%s) from %d s" % (video, clock))
-        started, played, sent, headers = time.time(), 0.0, 0, False
+        """Play what the clock says is on, from where it is, and carry on into the videos
+        after it for as long as the viewer stays. None if no video could be played, "gone"
+        if the viewer left, "ended" if it had to stop."""
+        started, played, sent, base, first, previous = time.time(), 0.0, 0, 0.0, True, None
         try:
-            while number < len(entry["picture"]):
-                body, problem = joined(entry, number, clock)
-                clock += float(entry["picture"][number][0])
-                if body is None:
-                    log(path, "segment", number, "failed:", problem)
+            while True:
+                videos = videos_of(source)
+                if not videos:
                     break
-                if not headers:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "video/mp2t")
-                    self.end_headers()
-                    headers = True
-                self.wfile.write(body)
-                sent += len(body)
-                played += float(entry["picture"][number][0])
-                number += 1
-                ahead = played - (time.time() - started) - LEAD_SECONDS
-                if ahead > 0:
-                    time.sleep(ahead)
+                # What is on at the moment the viewer will see: now, plus what is already sent.
+                index, position, order = on_air(name, videos, started + played)
+                video, length, title = order[index]
+                if not first:
+                    # A video that follows another starts at its beginning. Lengths in the list
+                    # are whole seconds, so the look-up can land on the video just played.
+                    if video == previous:
+                        index = (index + 1) % len(order)
+                        video, length, title = order[index]
+                    position = 0
+                elif length - position < 15:
+                    index, position = (index + 1) % len(order), 0  # about to end; not worth joining
+                entry = None
+                for attempt in range(3):  # gone from YouTube: the one after it, from its start
+                    video, length, title = order[(index + attempt) % len(order)]
+                    entry = vod(video)
+                    if entry:
+                        break
+                    position = 0
+                if not entry:
+                    break
+                number, clock = 0, 0.0
+                while (number < len(entry["picture"]) - 1
+                       and clock + float(entry["picture"][number][0]) <= position):
+                    clock += float(entry["picture"][number][0])
+                    number += 1
+                log(path, "start:", title[:60], "(%s) from %d s" % (video, clock))
+                while number < len(entry["picture"]):
+                    body, problem = joined(entry, number, base + clock, base)
+                    clock += float(entry["picture"][number][0])
+                    if body is None:
+                        log(path, "segment", number, "failed:", problem)
+                        break
+                    self.begin()
+                    self.wfile.write(body)
+                    sent += len(body)
+                    played += float(entry["picture"][number][0])
+                    number += 1
+                    ahead = played - (time.time() - started) - LEAD_SECONDS
+                    if ahead > 0:
+                        time.sleep(ahead)
+                base += clock
+                first, previous = False, video
         except (BrokenPipeError, ConnectionResetError):
-            pass
-        if headers:
             log(path, "closed,", sent // 1048576, "MB in", int(time.time() - started), "s")
-        return headers
+            return "gone"
+        if self.answered:
+            log(path, "stopped after", int(time.time() - started), "s")
+        return "ended" if sent else None
 
 
 if __name__ == "__main__":
