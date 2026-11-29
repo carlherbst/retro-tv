@@ -51,6 +51,22 @@ stream list and YouTube video ids are accepted, but it has no login.
 
 Memory: allow about 150 MB per stream being pulled. A channel and its HD copy pull separately.
 
+### Run it in a container
+
+The `Dockerfile` here builds the relay with `ffmpeg`, Deno (the JavaScript runtime `yt-dlp`
+needs for YouTube) and a start script that downloads the newest `yt-dlp` release file, and
+again every 24 hours (`YTDLP_REFRESH_HOURS`; `0` turns that off). A `yt-dlp` fixed at build
+time stops working within weeks; this one keeps itself current.
+
+```bash
+docker build -t retro-tv-relay ersatztv/youtube
+docker run -d --name relay -p 8090:8090 -v /path/to/relay:/relay:ro retro-tv-relay
+```
+
+`/path/to/relay` holds your `streams.json`; without the mount the example list is used. The
+`yt-dlp` file lives in `/data` (mount a volume there to keep it across restarts). It idles at
+about 20 MB.
+
 ### Two things the relay does that matter
 
 **Live sound stays in step.** YouTube sends a live stream's picture and sound as two separate
