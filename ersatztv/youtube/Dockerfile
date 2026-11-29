@@ -15,7 +15,7 @@ RUN curl -fsSL -o /tmp/deno.zip \
         "https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip" \
     && unzip -q /tmp/deno.zip -d /usr/local/bin && rm /tmp/deno.zip && deno --version
 
-COPY relay.py entrypoint.sh /app/
+COPY relay.py entrypoint.sh asylum.tsv /app/
 COPY streams.example.json /relay/streams.json
 RUN chmod 755 /app/entrypoint.sh
 

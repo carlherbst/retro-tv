@@ -33,8 +33,9 @@ two kinds of address:
 
 | Address | What it returns |
 |---|---|
-| `/live/<name>` | The live stream listed under `<name>` in the stream list, as MPEG-TS. |
+| `/live/<name>` | What the stream list has under `<name>`, as MPEG-TS: a live stream, or a shuffle of videos (below). |
 | `/vod/<id>.m3u8` | One YouTube video (by its 11-character id) as an ordinary segmented playlist. |
+| `/now/<name>` | What a shuffle is playing and what comes next, as JSON. |
 
 Settings (environment variables):
 
@@ -104,6 +105,39 @@ own advertising; your commercials cannot be inserted.
 
 Some broadcasters end and restart their YouTube stream. If a channel keeps answering "not
 currently live", look for the broadcaster's own site stream; `yt-dlp` supports many.
+
+## Fallbacks, and a shuffle of videos
+
+A name in the stream list can hold several sources, tried in order. The first that gives
+video is used; one that gives nothing is passed over for five minutes.
+
+```json
+{
+  "asylum": ["https://example.net/the-asylum.m3u8", {"shuffle": "/app/asylum.tsv"}],
+  "saved": {"shuffle": "https://tabs.example/api/export", "where": {"kind": "video"}},
+  "some-channel": ["https://www.youtube.com/@SomeChannel/live",
+                   {"shuffle": "https://www.youtube.com/@SomeChannel/videos", "newest": 100}]
+}
+```
+
+A source is an address (a live stream, as before) or a **shuffle**: a list of YouTube videos
+played end to end, round the clock, in an order reshuffled on every pass. The clock decides
+what is on, not the viewer, so a channel and its HD copy, or a viewer who comes back, land in
+the same video at the same place. Uses: a fallback for a live feed that is sometimes down, a
+channel from a list of saved videos, a channel that is live when its owner is and plays their
+uploads otherwise.
+
+| Key | Meaning |
+|---|---|
+| `shuffle` | Where the list is: a file (the film table `make-streams.py` writes; rows marked `skip` are left out), a web address that answers JSON (any objects with `video_id` or `id`, and `duration_s` or `duration`), or a YouTube channel or playlist address. |
+| `where` | For JSON: keep only objects with these values, such as `{"status": "queued"}`. |
+| `newest` | For a YouTube address: how many of the newest videos to list. Default 300. |
+| `min_seconds`, `max_seconds` | Leave out videos shorter or longer. Defaults 60 and 6 hours. |
+
+The list is read again every hour. A video that has gone from YouTube is skipped when its turn
+comes. The stream ends with each video and ErsatzTV asks again for the next, so give the
+stream file `is_live: true` and any `duration`; the guide shows the channel's name, not the
+videos' (ask `/now/<name>` for those). When the list changes, so does the order.
 
 ## A channel of films from a YouTube channel
 
