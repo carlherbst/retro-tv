@@ -129,7 +129,7 @@ uploads otherwise.
 
 | Key | Meaning |
 |---|---|
-| `shuffle` | Where the list is: a file (the film table `make-streams.py` writes; rows marked `skip` are left out), a web address that answers JSON (any objects with `video_id` or `id`, and `duration_s` or `duration`), or a YouTube channel or playlist address. |
+| `shuffle` | Where the list is, or several places in `[...]` merged into one list: a file (the film table `make-streams.py` writes; rows marked `skip` are left out), a web address that answers JSON (any objects with `video_id` or `id`, and `duration_s` or `duration`), or a YouTube channel or playlist address (a bare `@Name` address means that channel's uploads; videos only members may watch are left out). |
 | `where` | For JSON: keep only objects with these values, such as `{"status": "queued"}`. |
 | `newest` | For a YouTube address: how many of the newest videos to list. Default 300. |
 | `min_seconds`, `max_seconds` | Leave out videos shorter or longer. Defaults 60 and 6 hours. |

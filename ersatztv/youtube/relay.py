@@ -47,6 +47,8 @@ LEAD_SECONDS = 12
 # same answer, at most this many times in a row without a minute of video in between.
 RESTARTS = 5
 VIDEO_ID = r"[A-Za-z0-9_-]{11}"
+# Rows of a list that are left out: marked "skip", or videos only members or subscribers may watch.
+CLOSED = {"skip", "subscriber_only", "premium_only", "needs_auth", "private"}
 
 
 def log(*parts):
@@ -183,11 +185,12 @@ def listed(text, where):
                         walk(one)
         walk(json.loads(text))
         return found
-    # A table with a tab between columns: id, title, length; rows marked "skip" are left out
-    # (the film table make-streams.py writes). yt-dlp's listing has the same first three.
+    # A table with a tab between columns: id, title, length (the film table make-streams.py
+    # writes; yt-dlp's listing has the same first three).
     for line in text.splitlines():
         cells = line.split("\t")
-        if len(cells) >= 3 and re.fullmatch(VIDEO_ID, cells[0]) and "skip" not in cells[3:4]:
+        # the fourth column: "skip" in a film table, or what YouTube says about who may watch
+        if len(cells) >= 3 and re.fullmatch(VIDEO_ID, cells[0]) and not set(cells[3:4]) & CLOSED:
             found.append((cells[0], seconds(cells[2]), cells[1]))
     return found
 
@@ -199,20 +202,27 @@ def videos_of(source):
         cached = LIST_CACHE.get(key)
     if cached and time.time() - cached[0] < LIST_CACHE_SECONDS:
         return cached[1]
-    where = source["shuffle"]
+    places = source["shuffle"] if isinstance(source["shuffle"], list) else [source["shuffle"]]
+    shortest, longest = int(source.get("min_seconds", 60)), int(source.get("max_seconds", 6 * 3600))
+    videos, seen, where = [], set(), ""
     try:
-        if re.match(r"https?://(www\.)?youtube\.com/", where):
-            text = subprocess.run(
-                BASE + ["--flat-playlist", "--playlist-end", str(int(source.get("newest", 300))),
-                        "--print", "%(id)s\t%(title)s\t%(duration)s", where],
-                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180).stdout
-        elif re.match(r"https?://", where):
-            text = fetch(where)
-        else:
-            with open(where) as handle:
-                text = handle.read()
-        shortest, longest = int(source.get("min_seconds", 60)), int(source.get("max_seconds", 6 * 3600))
-        videos = [one for one in listed(text, source.get("where") or {}) if shortest <= one[1] <= longest]
+        for where in places:  # several lists make one shuffle
+            if re.match(r"https?://(www\.)?youtube\.com/", where):
+                if re.fullmatch(r"https?://(www\.)?youtube\.com/@[^/]+/?", where):
+                    where = where.rstrip("/") + "/videos"  # a channel's uploads, not its shorts and streams
+                text = subprocess.run(
+                    BASE + ["--flat-playlist", "--playlist-end", str(int(source.get("newest", 300))),
+                            "--print", "%(id)s\t%(title)s\t%(duration)s\t%(availability)s", where],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180).stdout
+            elif re.match(r"https?://", where):
+                text = fetch(where)
+            else:
+                with open(where) as handle:
+                    text = handle.read()
+            for one in listed(text, source.get("where") or {}):
+                if shortest <= one[1] <= longest and one[0] not in seen:
+                    seen.add(one[0])
+                    videos.append(one)
     except Exception as problem:
         log("list", where, "failed:", repr(problem)[:200])
         videos = []
