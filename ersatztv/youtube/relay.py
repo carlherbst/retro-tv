@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Pull a stream with yt-dlp and pass it through as MPEG-TS over HTTP.
 
-A name in the stream list is one address, or several sources tried in order: an address, or
-a list of YouTube videos played round the clock in a shuffled order ("shuffle").
+A name in the stream list is one address, or several sources tried in order: an address, a
+list of YouTube videos played round the clock in a shuffled order ("shuffle"), or a card with
+a line of text for when the others give nothing ("slate").
 """
 import http.server
 import json
@@ -33,7 +34,8 @@ BASE = ["python3", YTDLP, "-q", "--no-warnings", "--no-cache-dir"]
 FALLBACK_TIMEOUT = 15
 # A source that gave nothing is passed over for this long, so a channel whose first source is
 # down does not wait for it on every request.
-RETRY_SECONDS = 300
+RETRY_SECONDS = int(os.environ.get("RETRY_SECONDS", "300"))
+SLATE_FONT = os.environ.get("SLATE_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 FAILED = {}
 # A shuffle's video list is read again this often.
 LIST_CACHE_SECONDS = 3600
@@ -70,7 +72,8 @@ def sources_for(path):
         entry = entry["sources"]
     sources = entry if isinstance(entry, list) else [entry]
     sources = [one for one in sources
-               if (isinstance(one, str) and one) or (isinstance(one, dict) and one.get("shuffle"))]
+               if (isinstance(one, str) and one)
+               or (isinstance(one, dict) and (one.get("shuffle") or one.get("slate")))]
     return (match.group(1), sources) if sources else None
 
 
@@ -81,6 +84,23 @@ def live_command(address):
     # early on about half of all pulls.
     return BASE + [address, "--hls-use-mpegts", "--downloader-args", "ffmpeg_i:-copyts",
                    "-S", "res:720", "-o", "-"]
+
+
+def slate_command(text, seconds):
+    """A card with one line of text and silence, at the speed of a clock, for so many seconds.
+
+    Its clock starts at the time of day, so one card after another, or a card after a restart,
+    never runs backwards for the reader.
+    """
+    # an apostrophe would end the filter's quoted text: the typographic one draws the same
+    text = str(text).replace("\\", "").replace("'", "\u2019").replace(":", " ").replace("%", "")[:60]
+    return ["ffmpeg", "-v", "error", "-nostdin", "-re", "-f", "lavfi", "-i", "color=c=0x10184a:s=1280x720:r=30",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", str(seconds),
+            "-vf", "drawtext=fontfile=%s:text='%s':fontcolor=0xd8d8d8:fontsize=h/12:"
+                   "x=(w-text_w)/2:y=(h-text_h)/2" % (SLATE_FONT, text),
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+            "-g", "30", "-b:v", "500k", "-c:a", "aac", "-b:a", "96k",
+            "-output_ts_offset", str(int(time.time()) % 86400), "-f", "mpegts", "-"]
 
 
 def fetch(address):
@@ -354,7 +374,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             last = index == len(sources) - 1
             if not last and time.time() - FAILED.get((name, index), 0) < RETRY_SECONDS:
                 continue
-            if isinstance(source, dict):
+            if isinstance(source, dict) and source.get("slate"):
+                # The card runs until the sources before it are due another try, then ends,
+                # and the stream starts again from the first source.
+                outcome = self.pipe(path, slate_command(source["slate"], RETRY_SECONDS + 5), 20, "card")
+            elif isinstance(source, dict):
                 outcome = self.shuffle(path, name, source)
             else:
                 outcome = self.live(path, source, FIRST_BYTE_TIMEOUT if last else FALLBACK_TIMEOUT)
@@ -396,8 +420,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def live(self, path, address, patience):
         """Pass one address through. None if it gave no video, "gone" if the viewer left,
         "ended" if the source stopped."""
+        return self.pipe(path, live_command(address), patience, "video")
+
+    def pipe(self, path, command, patience, what):
+        """Run a command and pass on what it writes. None if it wrote nothing, "gone" if the
+        viewer left, "ended" if it stopped."""
         started = time.time()
-        process = subprocess.Popen(live_command(address), stdout=subprocess.PIPE,
+        process = subprocess.Popen(command, stdout=subprocess.PIPE,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
         sent, outcome = 0, "ended"
         try:
@@ -406,7 +435,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not chunk:
                 log(path, "no video within", int(time.time() - started), "s")
                 return None
-            log(path, "start, first video after", round(time.time() - started, 1), "s")
+            log(path, "start, first", what, "after", round(time.time() - started, 1), "s")
             self.begin()
             while chunk:
                 self.wfile.write(chunk)

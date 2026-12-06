@@ -134,6 +134,15 @@ uploads otherwise.
 | `newest` | For a YouTube address: how many of the newest videos to list. Default 300. |
 | `min_seconds`, `max_seconds` | Leave out videos shorter or longer. Defaults 60 and 6 hours. |
 
+A last source can be a **card**: `{"slate": "WE'LL BE RIGHT BACK"}` shows that line on a plain
+background, with silence, while the sources before it give nothing. It is for a camera or
+stream that is usually live: the card runs for five minutes, then the stream starts again
+from the first source, so the picture returns by itself.
+
+```json
+{"crossing": ["https://www.youtube.com/watch?v=<id>", {"slate": "WE'LL BE RIGHT BACK"}]}
+```
+
 The list is read again every hour. A video that has gone from YouTube is skipped when its turn
 comes. One video follows another in the same stream, on one clock. Give the stream file
 `is_live: true`; the guide shows the channel's name, not the videos' (ask `/now/<name>` for
