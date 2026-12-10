@@ -8,8 +8,9 @@
 //
 // Every warm channel is a live transcode on the server (and a file being
 // read from wherever the library lives), so this is used sparingly: only
-// while the viewer is flipping channels, and only for the next channel in
-// the direction of travel. See surf() in app.js.
+// after a channel up or down, once the viewer has stayed on the channel for
+// a few seconds (never while still flipping), and only for the next channel
+// in the direction of travel. See surf() in app.js.
 
 const POLL_MS = 4000;
 const MAX_FAILURES = 3;

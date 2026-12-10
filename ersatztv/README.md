@@ -253,6 +253,10 @@ channel can air as ordinary channels through ErsatzTV's Remote Streams library a
 relay service. How it works, the relay itself and a script that turns a YouTube channel's films
 into stream files are in [`youtube/`](youtube/README.md).
 
+A web page can air the same way (a weather loop, a clock): a small service shows it in a hidden
+browser, only while somebody is watching, and hands ErsatzTV the picture and sound. See
+[`pages/`](pages/README.md).
+
 ## Limits we ran into
 
 - **At most 8 channels can play at once on a consumer NVIDIA card**: each channel being watched

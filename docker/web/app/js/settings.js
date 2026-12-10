@@ -47,7 +47,7 @@ export const SETTINGS = [
   {
     id: 'warm', label: 'Fast flipping', default: 'on',
     options: [
-      ['on', 'On', 'While you flip channels, the next one is started ahead of time, so it appears at once.'],
+      ['on', 'On', 'When you stop on a channel while flipping, the next one is started ahead of time, so it appears at once.'],
       ['off', 'Off', 'A channel is only started when you tune to it. Easier on the server, slower to flip.'],
     ],
   },

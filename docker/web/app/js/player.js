@@ -5,8 +5,20 @@
 
 const Hls = window.Hls;
 
-const FLIP_WINDOW_MS = 2500;   // a tune this soon after the last one is "flipping"
-const FLIP_SETTLE_MS = 800;    // then wait this long for the flipping to stop
+// ---- Flipping ---------------------------------------------------------------------
+// Every stream asked for starts a transcode on the server that keeps running
+// for about 90 s after it is left, so a stream is only asked for once the
+// viewer has stopped on a channel. A tune right after a pause waits a moment
+// (TUNE_DELAY_MS) so that a quick double press only starts the channel landed
+// on. A tune soon after another one (FLIP_WINDOW_MS) is flipping: the channel
+// is only started once no other tune has followed for FLIP_SETTLE_MS. The
+// banner shows each channel's name and programme meanwhile, and the server
+// takes a few seconds to start a channel anyway, so the wait costs little.
+// Measured on 20 channel-ups one second apart: 2 streams asked for (the first
+// channel passed and the one landed on) instead of 20.
+const TUNE_DELAY_MS = 300;     // a tune after a pause starts this soon
+const FLIP_WINDOW_MS = 3000;   // a tune this soon after the last one is "flipping"
+const FLIP_SETTLE_MS = 1800;   // then wait until no tune has followed for this long
 
 // ---- Padding ----------------------------------------------------------------------
 // A live channel only exists a little ahead of real time: the server keeps
@@ -76,10 +88,11 @@ export class Player {
 
   // Flipping through channels must not start a stream for each one passed:
   // on the server every started channel keeps transcoding for about a
-  // minute after it is left, and the server can only run a few at once.
-  // So the first tune starts at once, and tunes that follow close behind
-  // wait until the flipping settles. A channel that is already running
-  // on the server (warm) costs nothing to join, so it never waits.
+  // minute and a half after it is left, and the server can only run a few
+  // at once. So a tune after a pause starts almost at once, and tunes that
+  // follow close behind wait until the flipping settles (see "Flipping"
+  // above). A channel that is already running on the server (warm) costs
+  // nothing to join, so it never waits.
   // stream: the channel number to ask the server for, when it is not the
   // channel's own (its HD twin).
   // watchSlow: report onSlow if the connection cannot keep up (HD).
@@ -92,9 +105,9 @@ export class Player {
     this.stream = stream || channel.num;
     this.retries = 0;
     this.slow = watchSlow ? { ratios: [], stalls: [], reported: false } : null;
-    if (!flipping) return this.#start();
+    if (warm) return this.#start();
     this.#set('tuning');
-    this.retryTimer = setTimeout(() => this.#start(), FLIP_SETTLE_MS);
+    this.retryTimer = setTimeout(() => this.#start(), flipping ? FLIP_SETTLE_MS : TUNE_DELAY_MS);
   }
 
   stop() {

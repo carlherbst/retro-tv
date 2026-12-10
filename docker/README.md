@@ -163,7 +163,7 @@ The cog opens settings. They are kept by the browser they were set in, so each d
 | Picture | **Original**: the whole 4:3 picture, as on the TV. **Fill the screen**: while watching, zooms in until the black bars around a widescreen show are off the screen; a true 4:3 show is left as it is. For wide monitors. The zoom follows the picture, so it can change when a 4:3 commercial follows a widescreen film. |
 | Episode numbers | **On** (the default): a show's season and episode, as `S01E02` (`S01E02-E03` for a double episode), after its title in the guide and before the episode's name in the panel and the channel bar. A long title is cut short before the number is; a cell too small for both shows only the title. Films and programmes without numbers show none. **Off**: titles only. The numbers come from the guide data (ErsatzTV's `episode-num`). |
 | Sleep | **As the server says** (`IDLE_TIMEOUT_MIN`, off unless set), **After 1 hour**, **After 90 min**, **After 3 hours** or **Off**: when to ask "Are you still watching?" (see "Sleep timer" below). |
-| Fast flipping | **On**: the next channel is warmed up while you flip (see below). **Off**: channels start only when tuned. |
+| Fast flipping | **On**: once you stop flipping for a moment, the next channel is warmed up (see below). **Off**: channels start only when tuned. |
 | Power | Only on the [Pi box](../pi-image/README.md): **Power off**, pressed twice, shuts the box down cleanly. A read-only **Network** line under it shows how the box is connected (wired, or the Wi-Fi band and signal). |
 
 ### Sleep timer
@@ -382,11 +382,19 @@ Pi box's `setup.sh` runs the same script and keeps the file in
 
 - **One stream while watching.** Each stream is a live transcode on the server. Highlighting
   shows in the guide streams nothing; only the channel you watch is streamed.
-- **Flipping channels warms up the next one.** After a channel up or down, the viewer starts the
-  next channel in the same direction on the server ahead of time, so the following flip shows a
-  picture in a fraction of a second instead of 2 to 4. This stops 30 seconds after your last
-  flip. Choosing from the guide or typing a number is always a cold start.
-- **Flipping very fast skips the channels in between**: only the one you land on is started.
+- **Flipping channels warms up the next one.** After a channel up or down, once you have stayed
+  on a channel for 3 seconds and its picture plays, the viewer starts the next channel in the
+  same direction on the server ahead of time, so the following flip shows a picture in a
+  fraction of a second instead of 2 to 4. Only one channel is warmed at a time, none while you
+  are still flipping, and it stops 30 seconds after your last flip. Choosing from the guide or
+  typing a number is always a cold start.
+- **Flipping skips the channels in between.** The banner shows each channel's name and programme
+  at once, but a channel's stream is only asked for once you stop on it: a single change starts
+  after 0.3 seconds, and while you keep changing channels (each change within 3 seconds of the
+  last) only once no further change has come for 1.8 seconds. Measured: twenty channel-ups one
+  second apart ask the server for 2 streams (the first channel passed and the one landed on),
+  then one warm-up; before, they asked for 20 streams and 20 warm-ups. Every stream started
+  keeps the server busy for about 90 seconds after you leave it (see below).
 - **The server can only run so many channels at once** (8 on a consumer NVIDIA card), and a
   channel keeps running there for a while after you leave it (about 90 seconds on ErsatzTV
   v26). Surfing through more than that in one stretch fills the server: the new channel then

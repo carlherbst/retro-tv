@@ -72,7 +72,7 @@ const HIDDEN_STOP_MS = 5 * 60 * 1000;    // stop streaming in a tab hidden this 
 const BEACON_MAX_IDLE_S = 30 * 86400;    // the tracker takes idle seconds up to this (MAX_IDLE)
 const BANNER_MS = 4000;
 const SURF_MS = 30 * 1000;               // warm-up ends this long after the last flip
-const SURF_SETTLE_MS = 900;              // start warming the next channel after this pause
+const SURF_SETTLE_MS = 3000;             // warm the next channel once the viewer has stayed this long
 const ROW = 29;                          // a 27 px row and its 2 px line
 const NARROW = 30;                       // cells narrower than this get no label
 const EP_ROOM = 110;                     // cells narrower than this leave the episode number to the panel
@@ -766,10 +766,13 @@ function moveSetting(delta) {
   renderSettings();
 }
 
-// Warm-up for channel flipping. After a channel up/down, the next channel
-// in the same direction is started on the server ahead of time, so the
-// next flip lands on a running stream. It stops 30 s after the last flip:
-// while simply watching, only the channel on screen is streamed.
+// Warm-up for channel flipping. After a channel up/down, once the viewer has
+// stayed on the channel for SURF_SETTLE_MS and its picture is playing, the
+// next channel in the same direction is started on the server ahead of
+// time, so the next flip lands on a running stream. Never while flipping
+// (each flip lets go of the warm channel), never more than one, and it stops
+// 30 s after the last flip: while simply watching, only the channel on
+// screen is streamed.
 const warmer = new Warmer();
 
 // Watch beacons for the channel tracker (TRACKER_URL; js/beacon.js). Off
@@ -813,16 +816,22 @@ playerStateHook = () => beacon.changed();
 let surfTimer = 0, surfSettleTimer = 0;
 
 function surf(direction) {
-  clearTimeout(surfTimer);
-  clearTimeout(surfSettleTimer);
-  if (getSetting('warm') !== 'on') return warmer.clear();
-  surfSettleTimer = setTimeout(() => {
+  stopSurf();
+  if (getSetting('warm') !== 'on') return;
+  const warmNext = () => {
+    // Not before the channel landed on plays: that one comes first.
+    const ch = tunedChannel();
+    if (ch && !ch.web && player.state !== 'playing') {
+      surfSettleTimer = setTimeout(warmNext, 1000);
+      return;
+    }
     const n = S.channels.length, at = S.channels.findIndex(c => c.id === S.tunedId);
     if (at < 0 || n < 3) return;
     const next = S.channels[((at + direction) % n + n) % n];
-    if (next.web) return warmer.clear();   // nothing to start on the server
+    if (next.web) return;   // nothing to start on the server
     warmer.set([streamOf(next)]);
-  }, SURF_SETTLE_MS);
+  };
+  surfSettleTimer = setTimeout(warmNext, SURF_SETTLE_MS);
   surfTimer = setTimeout(stopSurf, SURF_MS);
 }
 

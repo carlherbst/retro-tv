@@ -1,0 +1,8 @@
+{
+  "weatherstar": {
+    "url": "https://weatherstar.example/index.html?kiosk=true&mediaPlaying=true",
+    "width": 640,
+    "height": 480
+  },
+  "clock": "https://clock.example/"
+}
