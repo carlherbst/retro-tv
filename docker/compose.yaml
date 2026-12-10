@@ -89,6 +89,9 @@ services:
       TRACKER_TRUST_PROXY: ${TRACKER_TRUST_PROXY:-}
       TRACKER_HD_OFFSET: ${TRACKER_HD_OFFSET:-}
       TRACKER_IDLE_MIN: ${TRACKER_IDLE_MIN:-}
+      # The Now view: how long the guide is kept, and live views open at once.
+      TRACKER_GUIDE_TTL: ${TRACKER_GUIDE_TTL:-}
+      TRACKER_NOW_STREAMS: ${TRACKER_NOW_STREAMS:-}
     # Loopback by default, like the viewer: TRACKER_BIND=0.0.0.0, or a proxy,
     # for other devices. Browsers send their beacons here too.
     ports:

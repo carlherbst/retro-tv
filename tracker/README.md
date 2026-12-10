@@ -24,6 +24,7 @@ generator/make_snapshot.py ──PUT snapshot──► retro-tv-tracker containe
 |---|---|
 | **Channels** | Every channel as a tile or a row: kind (shows, films, mixed), size in hours, how many episodes and films have chapter marks and can take an ad break, its schedule (smart collections and their queries, playback order, filler presets), and its watch time. A channel's page lists its shows and films. |
 | **TV**, **Movies** | The whole library, with search, filters (channel, "not on any channel", genre, decade, resolution, chapters and ad breaks), sorting, and which channels each title is on. Select titles to queue a change. |
+| **Now** | Who is watching what, live: one row per channel and device with the channel's logo, the programme on air (title, S01E02 and episode title, start to end, how far in), the device, how long it has been on that channel, HD or SD, and whether anyone is at the controls; below, the last few channel changes ("Retro TV box: 34 → 12, 2 min ago"). It updates by itself. The same as JSON at `/api/now`, for another screen. |
 | **Popular** | The most watched channels (today, 7 days, 30 days) with a sparkline per channel, the busiest hours, the split by device, who is watching now, and the channels nobody watched in 30 days. |
 | **Queue** | The pending changes, planned channels and free-text notes, and the done ones with what was done. |
 
@@ -56,6 +57,10 @@ Settings in `docker/.env` (all optional; see `.env.example`):
 | `TRACKER_DEVICES` | empty | names for devices, by the address the tracker sees: `<pi-ip>=Retro TV box;<laptop-ip>=Laptop` |
 | `TRACKER_TV_LABEL` | empty | one name for every viewer in TV mode (`?tv`), when addresses do not tell devices apart (behind NAT or a proxy that hides them) |
 | `TRACKER_TRUST_PROXY` | off | `1` when a reverse proxy sits in front: the address comes from its `X-Forwarded-For` |
+| `TRACKER_HD_OFFSET` | `100` | where the HD twins are: channel number + this (`1000`, or `100,1000` while moving) |
+| `TRACKER_IDLE_MIN` | `90` | minutes without a key press after which a viewer that sends no sleep-timer setting counts as unattended |
+| `TRACKER_GUIDE_TTL` | `600` | seconds the Now view keeps ErsatzTV's guide before reading it again |
+| `TRACKER_NOW_STREAMS` | `16` | live Now views open at once; past that, pages ask every 5 s instead |
 
 Data lives in the Docker volume `retro-tv-tracker-data`: the snapshot, the queue, planned
 channels, the watch statistics and the token. Every write goes to a temp file, is synced and
@@ -230,6 +235,58 @@ channel, device and hour 400 days (`watch-daily.json`).
 at most 20 a minute per browser, 60 per address and 600 in all. A beacon can only add watch
 time.
 
+## The Now view
+
+What it shows comes from the same two sources as the statistics, with the same rules: a
+browser is on a channel from its beacons (until 90 s after its last one, or its "stop"); what
+ErsatzTV is playing that no beacon claims is **direct**, while ErsatzTV was fetched from in the
+last 45 s. So a browser shows up as soon as its stream plays, a Roku or Kodi within about 30 s
+(the poll), and a browser that just left is not shown as direct while ErsatzTV keeps its
+channel running. An HD twin is shown on its channel with an HD mark and its own number.
+
+- **The programme** comes from ErsatzTV's guide, `ERSATZTV_URL/iptv/xmltv.xml` (no API key),
+  read in the background only while somebody has the Now view or `/api/now` open, at most every
+  `TRACKER_GUIDE_TTL` seconds; the programmes from 3 hours ago to 12 hours ahead are kept. An HD
+  twin's own guide entry is used, else its channel's. Web channels have guide entries too.
+- **Logos** are the guide's channel icons, fetched from ErsatzTV by the tracker
+  (`/api/logo/{number}`, kept a day), so the page still loads nothing from elsewhere.
+- **On this channel** counts from the first beacon on that number (SD to HD is a change), or
+  for direct, from when ErsatzTV started the channel.
+- **Idle**: "no input for 12 min" from the viewer's `idle` (shown past 5 minutes), and
+  **unattended** past its sleep time or `TRACKER_IDLE_MIN`, as in the statistics. Direct players
+  say nothing about input.
+- **Recent changes** are kept in memory only (the last 30, shown for 6 hours) and start empty
+  when the tracker restarts. A "stop" followed within 30 s by a tune on the same device is one
+  change. Two devices with the same name are one row (×2) and share one line of changes.
+- **Updates**: the page keeps a Server-Sent Events stream (`/api/now/stream`) open while the
+  tab is on Now and visible: a new report on every beacon or poll that changes something, the
+  programme checked every 5 s, a keep-alive comment every 15 s, closed after 30 minutes (the
+  browser reconnects). If it cannot have one (too many open, a proxy that buffers), it asks
+  `/api/now` every 5 s. Behind a reverse proxy nothing needs setting for Caddy; nginx needs
+  `proxy_buffering off` for that path (the tracker also sends `X-Accel-Buffering: no`).
+
+`GET /api/now` (no token, like every read):
+
+```json
+{"generatedAt": "2026-11-20T21:04:05Z", "now": 1795208645, "tz": "UTC",
+ "viewers": [{"channel": "12", "tuned": "112", "name": "Kids", "hd": true, "device": "Laptop",
+              "kind": "stream", "count": 1, "since": 1795208100, "lastInput": 1795208400,
+              "unattended": false, "logo": "/api/logo/12",
+              "programme": {"title": "The Flintstones", "subtitle": "The Swimming Pool",
+                            "episode": "S01E04", "start": 1795207800, "stop": 1795209600},
+              "next": {"title": "The Jetsons", "start": 1795209600}}],
+ "changes": [{"t": 1795208100, "device": "Laptop", "from": "34", "to": "112",
+              "fromName": "Comedy", "toName": "Kids"}],
+ "guide": {"enabled": true, "fetchedAt": "2026-11-20T21:00:00Z", "error": null, "channels": 120},
+ "poller": {"enabled": true, "lastPoll": "2026-11-20T21:04:01Z", "lastError": null},
+ "rules": {"hdOffsets": [100], "idleMin": 90}}
+```
+
+Times are Unix seconds. `channel` is the SD number (an HD twin folded in), `tuned` the number
+actually playing. `kind` is `stream`, `web` (a web channel's page) or `direct`; `lastInput` is
+null when the viewer does not report it, `unattended` null for direct. `from` or `to` is null
+for tuning in or leaving.
+
 ## Known limits
 
 - The query evaluator assumes ErsatzTV's default operator is OR (Lucene's default, and
@@ -295,6 +352,9 @@ own number (from before the snapshot listed it); `124=24` folds such minutes int
 | DELETE | `/api/planned/{id}` | | delete one (refused while a pending request targets it) |
 | GET | `/api/meta` | | version, snapshot time, pending count |
 | GET | `/api/watch?days=30` | | watch seconds per day and channel, who is on now, poller state |
+| GET | `/api/now` | | who watches what now, the programme on air, recent changes ([The Now view](#the-now-view)) |
+| GET | `/api/now/stream` | | the same as Server-Sent Events (`event: now`) |
+| GET | `/api/logo/{number}` | | a channel's logo from ErsatzTV's guide |
 | POST | `/api/watch/beacon` | | a viewer's beacon (CORS) |
 
 The token goes in the header `X-Tracker-Token`. POST, PUT and PATCH need
@@ -312,7 +372,7 @@ and/or items, optional `channel`). A channel is a number (`"24"`) or a planned c
 
 ```bash
 cd tracker
-python3 -m unittest discover -s tests                   # the tests, about 3 s
+python3 -m unittest discover -s tests                   # the tests, about 5 s
 DATA_DIR=/tmp/tracker-data PORT=8413 python3 app/server.py
 ```
 
@@ -325,7 +385,7 @@ tracker/
 ├── app/static/           the page: plain HTML, CSS and JavaScript, no build step
 ├── generator/make_snapshot.py   builds and uploads the snapshot
 ├── tools/renumber.py     moves watch history to new channel numbers
-└── tests/                API and counting rules (against a fake ErsatzTV), generator
+└── tests/                API, counting rules and the Now view (against a fake ErsatzTV), generator
 ```
 
 ## Troubleshooting

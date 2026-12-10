@@ -18,6 +18,7 @@ import datetime as dt
 import gzip
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -365,6 +366,9 @@ MIN_SESSION = 20
 CLAIM_BEFORE, CLAIM_AFTER = 30, 60
 WARM_HOLD = 45
 BEACON_GAP = 150
+LIVE_BEACON, LIVE_SESSION = 90, 45     # on now: a beacon in the last 90 s, a session read in the last 45 s
+CHANGES_KEPT, CHANGES_SHOWN, CHANGES_HOURS = 30, 8, 6
+CHANGE_PAIR = 30                       # a leave and a tune-in this close together: one change
 WATCH_IDLE_MIN = float(os.environ.get("TRACKER_IDLE_MIN") or "90")
 MAX_IDLE = 30 * 86400
 # HD twins: the viewer's convention is group "HD" at number + 100.
@@ -562,6 +566,26 @@ class Watch:
         self.status = {"enabled": bool(ETV_URL and ETV_API_KEY), "lastPoll": None, "lastError": None,
                        "sessions": 0, "since": None}
         self.rl_client, self.rl_addr, self.rl_all = RateLimit(20), RateLimit(60), RateLimit(600)
+        # The Now view (memory only): per client, the number it tuned (an HD twin's own
+        # number), since when it is on that channel and its last input; the device ->
+        # channels seen at the last look, and the recent changes between looks.
+        self.meta = {}
+        self.seen = None
+        self.changes = deque(maxlen=CHANGES_KEPT)
+        self.changed = threading.Condition(self.lock)
+        self.version = 0
+
+    def touch(self):
+        """Something a Now view shows may have changed: wake the live streams."""
+        with self.lock:
+            self.version += 1
+            self.changed.notify_all()
+
+    def wait_change(self, version, timeout):
+        with self.lock:
+            if self.version == version:
+                self.changed.wait(timeout)
+            return self.version
 
     def load(self):
         with self.lock:
@@ -612,6 +636,8 @@ class Watch:
                     e["b"] = round(b)
                     self.dirty = True
                 live[sid] = b
+            if set(live) != set(self.live_etv):
+                self.touch()
             self.live_etv = live
             self.status.update(lastPoll=now(), lastError=None, sessions=len(live))
 
@@ -690,14 +716,22 @@ class Watch:
                 prev["b"] = ts      # what it was watching ran until now
                 if away is not None and "x" not in prev:
                     prev["x"] = min(ts, max(prev["a"], away))
+            m = self.meta.get(key)
             if event == "stop":
                 self.clients.pop(key, None)
-            elif not same:
-                e = {"k": "b", "c": c, "d": dev, "kind": kind, "hd": int(hd), "a": ts, "b": ts}
-                if away is not None:
-                    e["x"] = ts
-                self.events.append(e)
-                self.clients[key] = e
+                self.meta.pop(key, None)
+            else:
+                if not same:
+                    e = {"k": "b", "c": c, "d": dev, "kind": kind, "hd": int(hd), "a": ts, "b": ts}
+                    if away is not None:
+                        e["x"] = ts
+                    self.events.append(e)
+                    self.clients[key] = e
+                # For the Now view: on this number (SD -> HD twin is a change) since when,
+                # and the last key press, click or touch (when the viewer reports it).
+                since = m["since"] if prev and m and m["num"] == num else ts
+                self.meta[key] = {"num": num, "since": since,
+                                  "input": round(ts - idle) if idle is not None else None}
             for w in warm:
                 w = str(w) if isinstance(w, (str, int)) else ""
                 if not CHANNEL_RE.match(w) or (snapshot.channels and w not in snapshot.channels):
@@ -712,6 +746,7 @@ class Watch:
                     # The warm-up starts ~1 s before the beacon that reports it.
                     self.events.append({"k": "w", "c": wc, "a": ts - 10, "b": ts + WARM_HOLD})
             self.dirty = True
+            self.touch()
         return {"ok": True, "channel": c, "hd": bool(hd), "device": dev}
 
     # -- aggregates -----------------------------------------------------------
@@ -745,23 +780,80 @@ class Watch:
             self.dirty = False
             self.computed = t
 
-    def live(self, t=None):
-        """Who is on which channel right now (device labels only)."""
+    def now_rows(self, t=None):
+        """Who is on which channel right now: one row per channel (SD number; an HD twin
+        folds into it) and device label. Browsers from their beacons; what is left of
+        ErsatzTV's running sessions, as "direct" (the same rules as the minutes)."""
         t = t or time.time()
-        out = {}
+        rows = {}
+
+        def add(r):
+            k = (r["channel"], r["device"])
+            o = rows.get(k)
+            if o is None:
+                rows[k] = r
+                return
+            # Two viewers with one label on one channel: one row, counted twice.
+            o["count"] += 1
+            o["since"] = min(o["since"], r["since"])
+            if r["hd"] and not o["hd"]:
+                o["hd"], o["tuned"] = True, r["tuned"]
+            o["unattended"] = o["unattended"] and r["unattended"]
+            if r["input"] is not None and (o["input"] is None or r["input"] > o["input"]):
+                o["input"] = r["input"]
+
         with self.lock:
-            for e in self.clients.values():
-                if t - e["b"] <= 90:
-                    out.setdefault(e["c"], set()).add(e["d"])
-            claimed = set(out)
+            for key in [k for k in self.meta if k not in self.clients]:
+                del self.meta[key]
+            for key, e in self.clients.items():
+                if t - e["b"] > LIVE_BEACON:
+                    continue
+                m = self.meta.get(key) or {}
+                add({"channel": e["c"], "tuned": m.get("num") or e["c"], "hd": bool(e["hd"]), "device": e["d"],
+                     "kind": e["kind"], "since": m.get("since", e["a"]), "input": m.get("input"),
+                     "unattended": "x" in e, "count": 1})
+            claimed = {c for c, _ in rows}
             for e in self.events[-200:]:
                 # warm-ups, and a browser that just left: ErsatzTV keeps its session for a while
                 if (e["k"] == "w" and e["b"] >= t) or (e["k"] == "b" and e["b"] + CLAIM_AFTER >= t):
                     claimed.add(e["c"])
             for sid, last in self.live_etv.items():
                 e = self.etv.get(sid)
-                if e and t - last <= 45 and e["c"] not in claimed and e["b"] - e["a"] >= MIN_SESSION:
-                    out.setdefault(e["c"], set()).add("direct")
+                if e and t - last <= LIVE_SESSION and e["c"] not in claimed and e["b"] - e["a"] >= MIN_SESSION:
+                    add({"channel": e["c"], "tuned": sid.split("@", 1)[0], "hd": bool(e["hd"]), "device": "direct",
+                         "kind": "direct", "since": e["a"], "input": None, "unattended": None, "count": 1})
+            out = sorted(rows.values(), key=lambda r: (float(r["channel"]), r["device"]))
+            self.note_changes(out, t)
+        return out
+
+    def note_changes(self, rows, t):
+        """The device -> channels map against the last look: changes go to the feed
+        ("Pi: 34 -> 12"). Tuning in and leaving are changes from or to nothing; a
+        viewer that says "stop" on one channel and tunes the next a few seconds later
+        (two looks apart) is one change."""
+        cur = {}
+        for r in rows:
+            cur.setdefault(r["device"], set()).add(r["tuned"])
+        prev, self.seen = self.seen, cur
+        if prev is None:
+            return
+        key = lambda n: float(n)  # noqa: E731
+        for d in sorted(set(prev) | set(cur)):
+            gone = sorted(prev.get(d, set()) - cur.get(d, set()), key=key)
+            new = sorted(cur.get(d, set()) - prev.get(d, set()), key=key)
+            pairs = list(zip(gone, new)) + [(g, None) for g in gone[len(new):]] + [(None, n) for n in new[len(gone):]]
+            for a, b in pairs:
+                last = next((c for c in reversed(self.changes) if c["device"] == d), None)
+                if a is None and last and last["to"] is None and t - last["t"] <= CHANGE_PAIR:
+                    last["to"] = b
+                    continue
+                self.changes.append({"t": round(t), "device": d, "from": a, "to": b})
+
+    def live(self, t=None):
+        """Who is on which channel right now (device labels only)."""
+        out = {}
+        for r in self.now_rows(t):
+            out.setdefault(r["channel"], set()).add(r["device"])
         return [{"channel": c, "devices": sorted(d)} for c, d in sorted(out.items(), key=lambda x: float(x[0]))]
 
     def report(self, ndays):
@@ -796,10 +888,219 @@ watch = Watch()
 
 
 # ---------------------------------------------------------------------------
+# The Now view: the programme on air from ErsatzTV's XMLTV guide, and channel logos.
+#
+# The guide (ERSATZTV_URL/iptv/xmltv.xml, no API key) is read only while somebody
+# looks at the Now view or /api/now, at most every TRACKER_GUIDE_TTL seconds, in
+# the background; only the programmes from 3 h ago to 12 h ahead are kept.
+
+GUIDE_TTL = max(30.0, float(os.environ.get("TRACKER_GUIDE_TTL") or "600"))
+GUIDE_MAX = 128 * 1024 * 1024
+GUIDE_BEFORE, GUIDE_AHEAD = 3 * 3600, 12 * 3600
+LOGO_MAX, LOGO_TTL, LOGO_FAIL_TTL = 512 * 1024, 86400, 600
+NOW_STREAMS = max(1, int(os.environ.get("TRACKER_NOW_STREAMS") or "16"))
+NOW_STREAM_SECONDS, NOW_TICK, NOW_PING = 1800, 5, 15
+
+
+def parse_xmltv_time(s) -> float:
+    """XMLTV times: 20261210233000 -0500 (offset optional, UTC without)."""
+    s = str(s).strip()
+    t = dt.datetime.strptime(s[:14], "%Y%m%d%H%M%S")
+    m = re.search(r"([+-])(\d\d):?(\d\d)$", s[14:])
+    tz = dt.timezone.utc
+    if m:
+        off = dt.timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
+        tz = dt.timezone(off if m.group(1) == "+" else -off)
+    return t.replace(tzinfo=tz).timestamp()
+
+
+def parse_xmltv(src, t, before=GUIDE_BEFORE, ahead=GUIDE_AHEAD):
+    """(channels {number: {"name", "icon"}}, programmes {number: [{a, b, title, sub, ep}] by start})
+    for the programmes that overlap [t - before, t + ahead]. A channel's number is its
+    display-name that is a channel number (ErsatzTV writes "12 Name", "12" and "Name")."""
+    import xml.etree.ElementTree as ET
+    ids, chans, progs = {}, {}, {}
+    root = None
+    for ev, el in ET.iterparse(src, events=("start", "end")):
+        if root is None:
+            root = el
+        if ev != "end":
+            continue
+        if el.tag == "channel":
+            names = [d.text.strip() for d in el.findall("display-name") if d.text and d.text.strip()]
+            num = next((n for n in names if CHANNEL_RE.match(n)), None)
+            if num:
+                ids[el.get("id")] = num
+                name = next((n for n in names if n != num and not n.startswith(num + " ")), None) or \
+                    next((n[len(num) + 1:] for n in names if n.startswith(num + " ")), None)
+                icon = el.find("icon")
+                chans[num] = {"name": name, "icon": icon.get("src") if icon is not None else None}
+            root.clear()
+        elif el.tag == "programme":
+            num = ids.get(el.get("channel"))
+            try:
+                a, b = parse_xmltv_time(el.get("start")), parse_xmltv_time(el.get("stop"))
+            except (TypeError, ValueError):
+                a = b = None
+            if num and a is not None and b > t - before and a < t + ahead:
+                txt = lambda tag: ((el.findtext(tag) or "").strip() or None)  # noqa: E731
+                ep = next(((e.text or "").strip() for e in el.findall("episode-num")
+                           if e.get("system") == "onscreen" and (e.text or "").strip()), None)
+                progs.setdefault(num, []).append({"a": a, "b": b, "title": txt("title"), "sub": txt("sub-title"),
+                                                  "ep": ep})
+            root.clear()
+    for v in progs.values():
+        v.sort(key=lambda p: p["a"])
+    return chans, progs
+
+
+def on_air(progs, t):
+    """(the programme on air at t, the one after it) from a start-ordered list."""
+    cur = nxt = None
+    for p in progs or []:
+        if p["a"] <= t < p["b"]:
+            cur = p
+        elif p["a"] > t:
+            nxt = p
+            break
+    return cur, nxt
+
+
+class Guide:
+    def __init__(self, url):
+        self.url = url
+        self.lock = threading.Lock()
+        self.chans, self.progs = {}, {}
+        self.fetched = 0.0
+        self.fetched_at = None
+        self.error = None
+        self.busy = False
+        self.ready = threading.Event()
+        self.logos = {}     # number -> (time, content type, bytes) or (time, None, None)
+
+    def ensure(self, wait=0.0):
+        """Start a background refresh when the guide is older than the TTL; on the very
+        first look, wait up to `wait` seconds for it."""
+        if not self.url:
+            return
+        with self.lock:
+            start = not self.busy and time.time() - self.fetched > GUIDE_TTL
+            if start:
+                self.busy = True
+        if start:
+            threading.Thread(target=self.refresh, name="guide", daemon=True).start()
+        if wait and not self.ready.is_set():
+            self.ready.wait(wait)
+
+    def refresh(self):
+        t = time.time()
+        try:
+            req = urllib.request.Request(self.url, headers={"Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read(GUIDE_MAX + 1)
+                if len(raw) > GUIDE_MAX:
+                    raise ValueError("guide larger than %d MiB" % (GUIDE_MAX >> 20))
+                if r.headers.get("Content-Encoding") == "gzip" or raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+            chans, progs = parse_xmltv(io.BytesIO(raw), t)
+            with self.lock:
+                self.chans, self.progs = chans, progs
+                self.fetched, self.fetched_at, self.error = t, now(), None
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                # try again in a minute, not at once
+                self.fetched = t - GUIDE_TTL + 60
+                self.error = f"{now()} {type(e).__name__}: {e}"[:300]
+        finally:
+            with self.lock:
+                self.busy = False
+            self.ready.set()
+            watch.touch()
+
+    def lookup(self, nums, t):
+        """The first of the numbers (a twin's own, then its SD channel) the guide knows."""
+        with self.lock:
+            for n in nums:
+                if n in self.progs or n in self.chans:
+                    cur, nxt = on_air(self.progs.get(n), t)
+                    return (self.chans.get(n) or {}).get("name"), cur, nxt
+        return None, None, None
+
+    def has_logo(self, num):
+        with self.lock:
+            return bool((self.chans.get(num) or {}).get("icon"))
+
+    def logo(self, num):
+        """A channel's logo, fetched from ErsatzTV (the path of the guide's icon address,
+        always on ERSATZTV_URL) and kept for a day."""
+        t = time.time()
+        with self.lock:
+            hit = self.logos.get(num)
+            icon = (self.chans.get(num) or {}).get("icon")
+        if hit and t - hit[0] < (LOGO_TTL if hit[1] else LOGO_FAIL_TTL):
+            return hit[1], hit[2]
+        ctype = data = None
+        if icon and ETV_URL:
+            u = urlsplit(icon)
+            if u.path.startswith("/"):
+                try:
+                    with urllib.request.urlopen(ETV_URL + u.path + (f"?{u.query}" if u.query else ""), timeout=10) as r:
+                        ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                        body = r.read(LOGO_MAX + 1)
+                        if ct.startswith("image/") and ct != "image/svg+xml" and len(body) <= LOGO_MAX:
+                            ctype, data = ct, body
+                except Exception:  # noqa: BLE001
+                    pass
+        with self.lock:
+            if len(self.logos) > 2000:
+                self.logos.clear()
+            self.logos[num] = (t, ctype, data)
+        return ctype, data
+
+    def status(self):
+        with self.lock:
+            return {"enabled": bool(self.url), "fetchedAt": self.fetched_at, "error": self.error,
+                    "channels": len(self.chans)}
+
+
+guide = Guide(ETV_URL + "/iptv/xmltv.xml" if ETV_URL else "")
+
+
+def now_report(t=None):
+    """GET /api/now: who watches what right now, the programme on air, recent changes."""
+    t = t or time.time()
+    with lock:
+        snapshot.refresh()
+    viewers = []
+    for r in watch.now_rows(t):
+        gname, cur, nxt = guide.lookup([r["tuned"], r["channel"]], t)
+        logo_num = next((n for n in (r["tuned"], r["channel"]) if guide.has_logo(n)), None)
+        prog = lambda p: p and {"title": p["title"], "subtitle": p["sub"], "episode": p["ep"],  # noqa: E731
+                                "start": round(p["a"]), "stop": round(p["b"])}
+        viewers.append({
+            "channel": r["channel"], "tuned": r["tuned"],
+            "name": snapshot.channels.get(r["channel"]) or gname,
+            "hd": r["hd"], "device": r["device"], "kind": r["kind"], "count": r["count"],
+            "since": round(r["since"]), "lastInput": r["input"], "unattended": r["unattended"],
+            "logo": f"/api/logo/{logo_num}" if logo_num else None,
+            "programme": prog(cur), "next": prog(nxt) and {"title": nxt["title"], "start": round(nxt["a"])}})
+    with watch.lock:
+        changes = [dict(c) for c in watch.changes if c["t"] >= t - CHANGES_HOURS * 3600][-CHANGES_SHOWN:][::-1]
+        poller = {k: watch.status[k] for k in ("enabled", "lastPoll", "lastError")}
+    for c in changes:
+        c["fromName"] = snapshot.channels.get(sd_of(c["from"])[0]) if c["from"] else None
+        c["toName"] = snapshot.channels.get(sd_of(c["to"])[0]) if c["to"] else None
+    return {"generatedAt": now(), "now": round(t), "tz": WATCH_TZ, "viewers": viewers, "changes": changes,
+            "guide": guide.status(), "poller": poller, "rules": {"hdOffsets": HD_OFFSETS, "idleMin": WATCH_IDLE_MIN}}
+
+
+# ---------------------------------------------------------------------------
 # HTTP
 
 ROUTE_REQ = re.compile(r"^/api/requests/(\d+)$")
 ROUTE_PLANNED = re.compile(r"^/api/planned/(\d+)$")
+ROUTE_LOGO = re.compile(r"^/api/logo/(\d{1,4}(?:\.\d{1,2})?)$")
+now_streams = threading.BoundedSemaphore(NOW_STREAMS)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -822,7 +1123,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store" if self.path.startswith("/api") else "no-cache")
+        if "Cache-Control" not in (headers or {}):
+            self.send_header("Cache-Control", "no-store" if self.path.startswith("/api") else "no-cache")
         for k, v in SECURITY_HEADERS.items():
             self.send_header(k, v)
         for k, v in (headers or {}).items():
@@ -885,6 +1187,10 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             pid = int(m.group(1))
             return {"DELETE": lambda q: self.delete_planned(pid)}.get(method)
+        m = ROUTE_LOGO.match(p)
+        if m:
+            num = m.group(1)
+            return {"GET": lambda q: self.get_logo(num), "HEAD": lambda q: self.get_logo(num)}.get(method)
         table = {
             ("GET", "/healthz"): self.healthz, ("HEAD", "/healthz"): self.healthz,
             ("GET", "/api/snapshot"): self.get_snapshot, ("HEAD", "/api/snapshot"): self.get_snapshot,
@@ -893,6 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "/api/planned"): self.list_planned, ("POST", "/api/planned"): self.create_planned,
             ("GET", "/api/meta"): self.meta,
             ("GET", "/api/watch"): self.get_watch,
+            ("GET", "/api/now"): self.get_now, ("GET", "/api/now/stream"): self.now_stream,
             ("POST", "/api/watch/beacon"): self.post_beacon, ("OPTIONS", "/api/watch/beacon"): self.beacon_preflight,
         }
         h = table.get((method, p))
@@ -1129,6 +1436,57 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise BadRequest("days must be a number")
         self.send(HTTPStatus.OK, watch.report(max(1, min(n, DAILY_DAYS))))
+
+    # the Now view --------------------------------------------------------------
+    def get_now(self, q):
+        guide.ensure(wait=5)
+        self.send(HTTPStatus.OK, now_report())
+
+    def now_stream(self, q):
+        """Server-Sent Events: the /api/now report whenever it changes (looked at on every
+        beacon and poll, and every 5 s for a programme ending), a comment line every 15 s
+        to keep proxies from closing it. A bounded number at once (TRACKER_NOW_STREAMS); a
+        stream ends after 30 min and the browser reconnects by itself."""
+        if not now_streams.acquire(blocking=False):
+            return self.send(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "too many live views; poll /api/now"},
+                             headers={"Retry-After": "30"})
+        try:
+            self.close_connection = True
+            self.send_response(HTTPStatus.OK)
+            for k, v in {"Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store",
+                         "Connection": "close", "X-Accel-Buffering": "no", **SECURITY_HEADERS}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(b"retry: 5000\n\n")
+            self.wfile.flush()
+            guide.ensure(wait=5)
+            end = time.time() + NOW_STREAM_SECONDS
+            last, sent, version = None, 0.0, watch.version
+            while time.time() < end:
+                rep = now_report()
+                same = {k: v for k, v in rep.items() if k not in ("generatedAt", "now")}
+                key = json.dumps(same, sort_keys=True)
+                t = time.time()
+                if key != last:
+                    self.wfile.write(b"event: now\ndata: " + json.dumps(rep, ensure_ascii=False).encode() + b"\n\n")
+                    last, sent = key, t
+                elif t - sent >= NOW_PING:
+                    self.wfile.write(b": ping\n\n")
+                    sent = t
+                self.wfile.flush()
+                guide.ensure()
+                version = watch.wait_change(version, NOW_TICK)
+        except OSError:
+            pass                # the browser went away
+        finally:
+            now_streams.release()
+
+    def get_logo(self, num):
+        guide.ensure()
+        ctype, data = guide.logo(num)
+        if not data:
+            return self.error(HTTPStatus.NOT_FOUND, "no logo")
+        self.send(HTTPStatus.OK, data, ctype, headers={"Cache-Control": "public, max-age=86400"})
 
     def static(self, p):
         if p in ("", "/"):

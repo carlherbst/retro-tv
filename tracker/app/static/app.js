@@ -120,7 +120,7 @@
   function route() {
     const hash = decodeURIComponent(location.hash.replace(/^#/, "")) || "channels";
     const [v, arg] = hash.split("/");
-    S.view = ["channels", "channel", "tv", "movies", "queue", "popular"].includes(v) ? v : "channels";
+    S.view = ["channels", "channel", "tv", "movies", "queue", "popular", "now"].includes(v) ? v : "channels";
     S.channelNum = v === "channel" ? arg : null;
     for (const a of document.querySelectorAll(".tabs a")) {
       const on = a.dataset.view === (S.view === "channel" ? "channels" : S.view);
@@ -129,13 +129,14 @@
     }
     render();
     if ((S.view === "popular" || S.view === "channel") && Date.now() - S.watchAt > 30000) loadWatch();
+    nowLive();
   }
   window.addEventListener("hashchange", () => { route(); window.scrollTo(0, 0); });
 
   function render() {
     const main = $("#main");
     main.replaceChildren();
-    if (!S.snap && S.view !== "queue") {
+    if (!S.snap && S.view !== "queue" && S.view !== "now") {
       main.append(h("div", { class: "card empty" },
         h("h3", { text: "No snapshot yet" }),
         h("p", { text: "Run generator/make_snapshot.py on the workstation to upload one. The queue still works." })));
@@ -147,6 +148,7 @@
     else if (S.view === "tv") renderLibrary(main, "tv");
     else if (S.view === "movies") renderLibrary(main, "movies");
     else if (S.view === "popular") renderPopular(main);
+    else if (S.view === "now") renderNow(main);
     else renderQueue(main);
     updateBar();
   }
@@ -416,7 +418,7 @@
       W ? h("span", { class: "small muted", text: `Tracking since ${W.since || W.today} · ${W.poller.enabled ? (W.poller.lastError ? "ErsatzTV poll failing" : `ErsatzTV polled ${when(W.poller.lastPoll)}`) : "ErsatzTV poller off"}` }) : null));
     if (!W) { main.append(h("div", { class: "card empty", text: "No watch data yet." })); return; }
     const A = aggregate(n);
-    const live = h("div", { class: "live" }, h("b", { text: "On now: " }),
+    const live = h("div", { class: "live" }, h("a", { href: "#now" }, h("b", { text: "On now:" })), " ",
       W.live.length ? W.live.map((x) => h("span", { class: "live-item" }, chChip(x.channel),
         h("span", { class: "small muted", text: " " + x.devices.map(devName).join(", ") }))) : h("span", { class: "muted", text: "nothing is being watched" }));
     main.append(live);
@@ -472,6 +474,120 @@
       h("div", { class: "chans" }, never.map((c) => chChip(c.number)))));
   }
   function bigFact(k, v) { return h("div", { class: "fact" }, h("div", { class: "k", text: k }), h("div", { class: "v big", text: v })); }
+
+  // ---------- now (who watches what, live)
+  // Server-Sent Events from /api/now/stream while this view is open and the tab is
+  // visible; if the stream cannot be had (too many open, a proxy in the way), the
+  // page asks /api/now every 5 s instead. Times move on locally every 5 s.
+  const NOW = { data: null, es: null, poll: null, tick: null, mode: "off", errors: 0 };
+  async function nowFetch() {
+    try { nowData(await api("GET", "/api/now")); } catch (e) { NOW.mode = "offline"; if (S.view === "now") render(); }
+  }
+  function nowData(d) {
+    NOW.data = d;
+    NOW.skew = d.now * 1000 - Date.now();   // the server's clock, for "since" and progress
+    if (S.view === "now") render();
+  }
+  function nowStop() {
+    if (NOW.es) { NOW.es.close(); NOW.es = null; }
+    clearInterval(NOW.poll); clearInterval(NOW.tick); NOW.poll = NOW.tick = null;
+    NOW.mode = "off";
+  }
+  function nowPolling() {
+    if (NOW.es) { NOW.es.close(); NOW.es = null; }
+    NOW.mode = "polling";
+    if (!NOW.poll) NOW.poll = setInterval(nowFetch, 5000);
+    nowFetch();
+  }
+  function nowLive() {
+    const want = S.view === "now" && !document.hidden;
+    if (!want) { nowStop(); return; }
+    if (NOW.es || NOW.poll) return;
+    if (!NOW.tick) NOW.tick = setInterval(() => { if (S.view === "now" && NOW.data) render(); }, 5000);
+    if (!window.EventSource || NOW.errors >= 3) { nowPolling(); return; }
+    const es = new EventSource("/api/now/stream");
+    NOW.es = es; NOW.mode = "connecting";
+    es.addEventListener("now", (e) => { NOW.mode = "live"; NOW.errors = 0; try { nowData(JSON.parse(e.data)); } catch { /* skip */ } });
+    es.onerror = () => {
+      // closed for good (503: too many streams), or failing again and again: poll instead
+      if (es.readyState === EventSource.CLOSED || ++NOW.errors >= 3) nowPolling();
+      else { NOW.mode = "reconnecting"; if (S.view === "now") render(); }
+    };
+    if (!NOW.data) nowFetch();
+  }
+  document.addEventListener("visibilitychange", nowLive);
+  const nowMs = () => Date.now() + (NOW.skew || 0);
+  function ago(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return "just now";
+    const m = Math.floor(sec / 60);
+    if (m < 60) return `${m} min`;
+    return `${Math.floor(m / 60)} h ${m % 60 ? `${m % 60} min` : ""}`.trim();
+  }
+  const hhmm = (t) => new Date(t * 1000).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  function nowName(num, name) { return name ? `${num} ${name}` : String(num); }
+  function renderNow(main) {
+    const d = NOW.data;
+    const state = { live: ["live", "Live"], polling: ["poll", "Updating every 5 s"], connecting: ["wait", "Connecting…"],
+      reconnecting: ["wait", "Reconnecting…"], offline: ["off", "Tracker unreachable"], off: ["wait", ""] }[NOW.mode] || ["wait", ""];
+    main.append(h("div", { class: "toolbar nowbar" }, h("h2", { text: "Watching now" }),
+      h("span", { class: `livedot ${state[0]}`, role: "status" }, h("i"), state[1]),
+      h("span", { class: "spacer" }),
+      d ? h("span", { class: "small muted", text: d.guide.enabled
+        ? (d.guide.fetchedAt ? `Guide from ErsatzTV, read ${when(d.guide.fetchedAt)}${d.guide.error ? " (last read failed)" : ""}` : (d.guide.error ? "Guide not available" : "Reading the guide…"))
+        : "No guide (ERSATZTV_URL not set)" }) : null));
+    if (!d) { main.append(h("div", { class: "card empty", text: "Loading…" })); return; }
+    const t = nowMs() / 1000;
+    const list = h("div", { class: "nowlist" });
+    for (const v of d.viewers) {
+      const p = v.programme;
+      const idleFor = v.lastInput != null ? t - v.lastInput : null;
+      const logo = v.logo ? h("img", { class: "nowlogo", src: v.logo, alt: "", loading: "lazy", onerror: (e) => e.target.replaceWith(h("span", { class: "chnum", text: v.tuned })) })
+        : h("span", { class: "chnum", text: v.tuned });
+      let progBox;
+      if (p) {
+        const span = Math.max(1, p.stop - p.start), done = Math.min(span, Math.max(0, t - p.start));
+        const ep = [p.episode, p.subtitle].filter(Boolean).join(" · ");
+        const i = h("i"); i.style.width = `${(100 * done) / span}%`;
+        progBox = h("div", { class: "prog" },
+          h("div", { class: "ptitle", text: p.title || "–" }),
+          ep ? h("div", { class: "pep", text: ep }) : null,
+          h("div", { class: "ptime" },
+            h("span", { class: "num", text: `${hhmm(p.start)}–${hhmm(p.stop)}` }),
+            h("div", { class: "bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round((100 * done) / span)), "aria-label": "Programme progress" }, i),
+            h("span", { class: "num muted", text: `${ago(p.stop - t).replace("just now", "<1 min")} left` })),
+          v.next ? h("div", { class: "small muted", text: `Next at ${hhmm(v.next.start)}: ${v.next.title || "–"}` }) : null);
+      } else {
+        progBox = h("div", { class: "prog" }, h("div", { class: "muted", text: d.guide.enabled ? "No guide entry for this time." : "No guide." }));
+      }
+      const devTitle = v.device === "direct" ? "Plays ErsatzTV directly (Roku, Kodi, other players): seen only as a running channel" : `${v.kind === "web" ? "Web page" : "Stream"} in the viewer`;
+      list.append(h("div", { class: "nowcard" + (v.unattended ? " away" : "") },
+        h("a", { class: "nowch", href: `#channel/${encodeURIComponent(v.channel)}`, title: `Channel ${v.tuned}` }, logo),
+        h("div", { class: "nowbody" },
+          h("div", { class: "nowhead" },
+            h("a", { class: "chip", href: `#channel/${encodeURIComponent(v.channel)}`, text: v.tuned }),
+            h("b", { class: "nowname", text: v.name || "" }),
+            v.hd ? h("span", { class: "pill hd", text: "HD" }) : h("span", { class: "pill", text: "SD" }),
+            h("span", { class: "pill dev", title: devTitle }, h("i", { class: `sw ${devClass(v.device)}` }), v.device + (v.count > 1 ? ` ×${v.count}` : ""))),
+          progBox,
+          h("div", { class: "nowmeta small muted" },
+            h("span", { text: `On this channel ${ago(t - v.since).replace("just now", "under a minute")}` }),
+            v.unattended ? h("span", { class: "pill away", title: "No key press past the viewer's sleep time: not counted as watch time", text: "unattended" })
+              : idleFor != null && idleFor >= 300 ? h("span", { text: `no input for ${ago(idleFor)}` }) : null,
+            v.device === "direct" ? h("span", { text: "idle state unknown" }) : null))));
+    }
+    if (!d.viewers.length) list.append(h("div", { class: "card empty" }, h("h3", { text: "Nobody is watching" }),
+      h("p", { class: "small", text: "A channel shows up here as soon as a viewer tunes in; players that use ErsatzTV directly within about 30 s." })));
+    const feed = h("div", { class: "card" }, h("h3", { text: "Recent changes" }),
+      d.changes.length ? h("ul", { class: "feed" }, d.changes.map((c) => h("li", {},
+        h("b", { text: `${c.device}: ` }),
+        c.from && c.to ? [h("span", { title: nowName(c.from, c.fromName), text: c.from }), " → ", h("span", { title: nowName(c.to, c.toName), text: c.to })]
+          : c.to ? h("span", { title: nowName(c.to, c.toName), text: `tuned in to ${c.to}` }) : h("span", { title: nowName(c.from, c.fromName), text: `left ${c.from}` }),
+        h("span", { class: "muted", text: t - c.t < 60 ? ", just now" : `, ${ago(t - c.t)} ago` }))))
+        : h("p", { class: "small muted", text: "No changes since the tracker started (kept in memory for 6 hours)." }),
+      h("p", { class: "small muted" }, "The same as JSON: ", h("a", { href: "/api/now", text: "/api/now" })));
+    main.append(h("div", { class: "qgrid nowgrid" }, list, h("div", {}, feed)));
+  }
 
   // ---------- library
   function decadeOf(y) { return y ? `${Math.floor(y / 10) * 10}s` : ""; }
