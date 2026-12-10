@@ -149,6 +149,12 @@ Keep it on your own network or VPN. Do not publish it to the internet: there is 
 - Add `?tv` to the address for the plain 640×480 layout, whatever the window's shape.
 - Add `&screen=4:3` when the screen shows the window as 4:3 whatever its pixel count (a CRT fed
   720×480 from the Pi's composite jack): the page is laid out for square pixels and stretched.
+- Add `?watch` to start in the picture instead of the guide: after the splash, the channel
+  watched last time (the first channel on a first visit) plays in the full window with no key
+  pressed, for a screen nobody stands at. `?watch=5` starts on channel 5 instead, falling back
+  to the last-watched channel if the guide has no channel 5. Back or Escape opens the guide as
+  usual. It combines with the others: `?tv&watch`, `?watch&screen=4:3`. Where the browser
+  allows no sound before the first key, the picture starts muted, as it does in the guide.
 - **Full screen** on a phone or tablet also turns the screen on its side. (iPhones cannot put a
   page in full screen; there the button hands the picture to the phone's own video player.)
 

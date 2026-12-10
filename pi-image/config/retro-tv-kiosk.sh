@@ -12,6 +12,7 @@ PAGE=guide
 case "$PAGE" in
     overscan) URL="http://127.0.0.1:8410/overscan.html" ;;      # the margin test pattern
     tvguide)  URL="http://127.0.0.1:8410/tvguide.html?tv" ;;    # the scrolling listings channel page
+    watch)    URL="http://127.0.0.1:8410/?tv&watch" ;;          # the guide, but starting in the picture
     *)        URL="http://127.0.0.1:8410/?tv" ;;
 esac
 # The Pi's composite output is 720x480 pixels shown as 4:3: tell the viewer so

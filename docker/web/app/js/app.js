@@ -66,6 +66,12 @@ const SCREEN_SHAPE = (() => {
   const m = /^(\d+):(\d+)$/.exec(new URLSearchParams(location.search).get('screen') || '');
   return m && +m[2] ? +m[1] / +m[2] : 0;
 })();
+// ?watch starts a visit in the picture instead of the guide: once the splash
+// is gone, the channel watched last time (the first one on a first visit)
+// plays in the full window, with no key to press (a screen on a wall). With a
+// channel number, ?watch=5 starts on that channel when the guide has it.
+const START_WATCH = new URLSearchParams(location.search).has('watch');
+const START_NUM = (new URLSearchParams(location.search).get('watch') || '').trim();
 const LAST_CHANNEL_KEY = 'retro-tv.last-channel';
 const REFRESH_MS = 15 * 60 * 1000;       // re-read the listings this often
 const HIDDEN_STOP_MS = 5 * 60 * 1000;    // stop streaming in a tab hidden this long
@@ -888,14 +894,21 @@ function watch(ch) {
 
 // Start of a visit: the channel watched last time (the first one on a first
 // visit) starts playing in the corner box, like a television being switched
-// on. The guide stays up. A tab opened in the background waits until it is
-// looked at, so it does not hold a stream on the server unseen.
+// on. The guide stays up; with ?watch it goes straight to the full window
+// instead. A tab opened in the background waits until it is looked at, so it
+// does not hold a stream on the server unseen.
 let startPending = false;
 function autoStart() {
   const ch = focusChannel();
   if (!ch || S.tunedId || idle.asleep) return;
   if (document.hidden) { startPending = true; return; }
   startPending = false;
+  if (START_WATCH) {
+    watch(ch);
+    // The banner shown under the splash would be gone before it is seen.
+    splashDone.then(showBanner);
+    return;
+  }
   tune(ch);
   render();
 }
@@ -1513,6 +1526,10 @@ async function refresh(manual = false) {
     let wanted = focusId;
     if (first) {
       try { wanted = localStorage.getItem(LAST_CHANNEL_KEY); } catch { /* private mode */ }
+      // ?watch=<number>: that channel, if the guide has it.
+      const asked = /^\d+(\.\d+)?$/.test(START_NUM)
+        && S.channels.find(c => parseFloat(c.num) === parseFloat(START_NUM));
+      if (asked) wanted = asked.id;
     }
     const at = S.channels.findIndex(c => c.id === wanted);
     S.focusCh = at >= 0 ? at : (first ? 0 : S.focusCh);
@@ -1596,5 +1613,5 @@ if (document.fonts) document.fonts.addEventListener('loadingdone', () => render(
 // read in the meantime and is usually ready by the time the splash fades.
 applyTheme(getSetting('theme'));
 applyLayout();
-showSplash(getSetting('theme'));
+const splashDone = showSplash(getSetting('theme'));
 refresh();
